@@ -15,6 +15,14 @@ const rooms = ref([])
 const seats = ref([])
 const mine = ref([])
 const history = ref([])
+const waitlist = ref([])
+const waitlistLabels = {
+  waiting: '排队中',
+  promoted: '已递补',
+  cancelled: '已退出',
+  expired: '已过期',
+  skipped: '未递补',
+}
 const selectedSeat = ref(null)
 const changeSeatInfo = ref(null)
 const changeTargetNo = ref('')
@@ -174,10 +182,41 @@ async function loadHistory() {
   history.value = await api('/reservations?scope=history')
 }
 
+async function loadWaitlist() {
+  waitlist.value = await api('/waitlist')
+}
+
+function joinWaitlist() {
+  return guard(async () => {
+    if (!form.seat_id || !form.start_time || !form.end_time) {
+      throw new Error('请先点座位详情，并填写候补起止时间')
+    }
+    const entry = await api('/waitlist', {
+      method: 'POST',
+      body: {
+        seat_id: Number(form.seat_id),
+        start_time: withTz(form.start_time),
+        end_time: withTz(form.end_time),
+      },
+    })
+    await loadWaitlist()
+    notice.value = `已加入候补，当前排第 ${entry.position} 位，递补成功后会自动生成预约并通知`
+  })
+}
+
+function leaveWaitlist(row) {
+  return guard(async () => {
+    await api(`/waitlist/${row.id}/cancel`, { method: 'POST' })
+    await loadWaitlist()
+    await loadMine()
+  }, '已退出候补')
+}
+
 async function refreshAll() {
   return guard(async () => {
     if (!search.date) search.date = defaultDate()
     await loadRooms()
+    await loadWaitlist()
     await loadSeats()
     await loadMine()
     await loadHistory()
@@ -203,6 +242,7 @@ function createReservation() {
     const created = await api('/reservations', { method: 'POST', body })
     notice.value = `已预约 ${created.reservation_no}（座位 ${created.seat_id}）`
     form.request_key = ''
+    await loadWaitlist()
     await loadMine()
     await loadHistory()
     await loadSeats()
@@ -222,6 +262,7 @@ function changeSeat() {
     changeForm.seat_id = ''
     changeSeatInfo.value = null
     changeTargetNo.value = ''
+    await loadWaitlist()
     await loadMine()
     await loadSeats()
   }, '已改约座位')
@@ -241,6 +282,7 @@ function confirmCancel() {
   cancelTarget.value = null
   return guard(async () => {
     await api(`/reservations/${row.id}/cancel?confirm=true`, { method: 'POST' })
+    await loadWaitlist()
     await loadMine()
     await loadHistory()
     await loadSeats()
@@ -257,6 +299,7 @@ function tempLeave(row) {
 function endUse(row) {
   return guard(async () => {
     await api(`/reservations/${row.id}/end`, { method: 'POST', body: { confirm: true } })
+    await loadWaitlist()
     await loadMine()
     await loadHistory()
     await loadSeats()
@@ -336,6 +379,7 @@ onMounted(async () => {
   await guard(async () => {
     await loadRooms()
     applySaneDefaults(rooms.value)
+    await loadWaitlist()
     await loadSeats()
     await loadMine()
     await loadHistory()
@@ -351,6 +395,7 @@ const SECTION_TABS = [
   { id: 'sec-search', label: '找座位' },
   { id: 'sec-create', label: '预约' },
   { id: 'sec-mine', label: '我的预约' },
+  { id: 'sec-waitlist', label: '我的候补' },
   { id: 'sec-history', label: '历史' },
 ]
 const activeTab = ref('sec-rooms')
@@ -596,6 +641,7 @@ function jumpTo(id) {
 
     <section id="sec-create" class="panel">
       <h3>创建预约</h3>
+      <p class="hint">需要候补时，取消「仅空闲」筛选，点击已占用座位的「详情」后填写时段。</p>
       <div class="row">
         <label class="check">
           <input v-model="form.mode" type="radio" value="seat" />
@@ -648,9 +694,12 @@ function jumpTo(id) {
           <input v-model="form.request_key" placeholder="至少 8 位，刷新重试时保持不变" />
         </label>
         <button class="primary">提交预约</button>
+        <button v-if="form.mode === 'seat'" type="button" @click="joinWaitlist">加入候补</button>
       </form>
       <p class="hint">
         同一时段只能约一个座位，时间冲突时会提示。默认时段落在开放窗口内且不跨午夜。
+        候补在所需时段可完整满足时，按排队先后自动递补；加入即同意生成预约并按规则签到。
+        若递补时开始时间已过，将从递补时刻起预约，结束时间不变。
       </p>
     </section>
 
@@ -717,6 +766,29 @@ function jumpTo(id) {
         </div>
         <button :disabled="!changeForm.seat_id">确认改约</button>
       </form>
+    </section>
+
+    <section id="sec-waitlist" class="panel">
+      <h3>我的候补</h3>
+      <button type="button" @click="refreshAll">刷新候补与预约</button>
+      <EmptyState v-if="!waitlist.length" title="暂无候补记录。" />
+      <div class="res-cards">
+        <article v-for="row in waitlist" :key="row.id" class="res-card">
+          <header>
+            <strong>{{ row.room_name }} / {{ row.seat_code }}</strong>
+            <span>{{ waitlistLabels[row.status] || row.status }}</span>
+          </header>
+          <p>{{ fmt(row.start_time) }} — {{ fmt(row.end_time) }}</p>
+          <p v-if="row.status === 'waiting'">当前排第 {{ row.position }} 位</p>
+          <p v-if="row.reason">{{ row.reason }}</p>
+          <p v-if="row.reservation_id">
+            已生成预约 #{{ row.reservation_id }}，请到「我的预约」查看并及时签到。
+          </p>
+          <button v-if="row.status === 'waiting'" type="button" @click="leaveWaitlist(row)">
+            退出候补
+          </button>
+        </article>
+      </div>
     </section>
 
     <section id="sec-history" class="panel">

@@ -4,7 +4,14 @@ from datetime import date, datetime, time
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
-from app.models.enums import CancelType, ReservationStatus, RoomStatus, SeatStatus, ZoneType
+from app.models.enums import (
+    CancelType,
+    ReservationStatus,
+    RoomStatus,
+    SeatStatus,
+    WaitlistStatus,
+    ZoneType,
+)
 from app.timeutil import tz
 
 
@@ -70,6 +77,27 @@ class ReservationIn(BaseModel):
             object.__setattr__(self, "room_id", None)
             object.__setattr__(self, "zone_type", None)
         return self
+
+
+class WaitlistIn(ReservationIn):
+    """首轮只支持指定座位，时间规则直接复用预约输入校验。"""
+
+    seat_id: int = Field(gt=0)
+
+
+class WaitlistOut(BaseModel):
+    id: int
+    seat_id: int
+    room_name: str
+    seat_code: str
+    start_time: datetime
+    end_time: datetime
+    created_at: datetime
+    status: WaitlistStatus
+    reservation_id: int | None
+    resolved_at: datetime | None
+    reason: str | None
+    position: int | None  # 同座位、相交时段内的当前位置；非等待状态为空
 
 
 class ChangeSeatIn(BaseModel):

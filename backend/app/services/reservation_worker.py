@@ -5,6 +5,7 @@ import logging
 
 from app.config import get_settings
 from app.db import SessionLocal
+from app.services.notifications import retry_pending
 from app.services.reservations import expire_due, sweep_reservations
 
 logger = logging.getLogger(__name__)
@@ -19,7 +20,11 @@ def sweep() -> int:
 def full_sweep() -> dict[str, int]:
     """完整扫尾（超窗、暂离超时、提醒）。"""
     with SessionLocal() as session:
-        return sweep_reservations(session)
+        result = sweep_reservations(session)
+    # 单独会话/事务消费，进程重启后也能继续处理已提交的失败通知。
+    with SessionLocal() as session:
+        retry_pending(session)
+    return result
 
 
 async def run(stop: asyncio.Event) -> None:

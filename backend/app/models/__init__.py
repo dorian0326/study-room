@@ -17,10 +17,12 @@ from app.models.entities import (
     StudyRoom,
     User,
     ViolationRecord,
+    WaitlistEntry,
     role_permissions,
     user_roles,
 )
 from app.models.logs import LoginLog
+from app.models.notification_retry import NotificationRetry
 
 __all__ = [
     "Appeal",
@@ -32,6 +34,7 @@ __all__ = [
     "EntryExitRecord",
     "LoginLog",
     "Notification",
+    "NotificationRetry",
     "OpeningSchedule",
     "PasswordResetToken",
     "Permission",
@@ -43,6 +46,7 @@ __all__ = [
     "SystemSetting",
     "User",
     "ViolationRecord",
+    "WaitlistEntry",
     "enums",
     "role_permissions",
     "user_roles",

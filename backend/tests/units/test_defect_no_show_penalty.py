@@ -10,20 +10,38 @@ from app.models import Restriction, ViolationRecord
 from app.models import enums as E
 from app.schemas.admin import BusinessSettings
 from app.services import reservations as service
+from app.services import violations as violation_service
 
 
 @pytest.mark.parametrize("warning_count, ban_days", [(3, 1), (5, 2), (7, 3)])
 def test_srs_br095_no_show_must_apply_penalty_tier(
-    monkeypatch, session, booking, moment, warning_count, ban_days,
+    monkeypatch,
+    session,
+    booking,
+    moment,
+    warning_count,
+    ban_days,
 ):
     booking.start_time = moment - timedelta(hours=1)
     previous = SimpleNamespace(
-        period_start=moment - timedelta(days=1), period_seq=warning_count - 1,
+        period_start=moment - timedelta(days=1),
+        period_seq=warning_count - 1,
     )
     monkeypatch.setattr(service, "get_business_settings", lambda _: BusinessSettings())
+    monkeypatch.setattr(violation_service, "get_business_settings", lambda _: BusinessSettings())
     monkeypatch.setattr(service.audit, "record", Mock())
+
     # 没有当前预约的重复违规；同一统计周期已有前 warning_count-1 次警告。
-    session.scalar.side_effect = [None, previous]
+    # 统一处罚实现按实际警告条数计数，补齐该查询；保留原来的处罚预期。
+    def query_result(query):
+        sql = str(query)
+        if "count(" in sql:
+            return warning_count - 1
+        if "ORDER BY violation_records.occurred_at" in sql:
+            return previous
+        return None
+
+    session.scalar.side_effect = query_result
     session.scalars.side_effect = [[booking], []]
 
     service._expire_due(session, moment)

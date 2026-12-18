@@ -23,7 +23,7 @@ from app.db import transaction
 from app.deps import CurrentUser, SessionDep, require_permission
 from app.models import Appeal, Notification, Reservation, Seat, StudyRoom, User, ViolationRecord
 from app.models import enums as E
-from app.schemas.reservations import ChangeSeatIn, CheckInIn, ReservationIn
+from app.schemas.reservations import ChangeSeatIn, CheckInIn, ReservationIn, WaitlistIn, WaitlistOut
 from app.schemas.workflows import (
     AppealCreate,
     AppealOut,
@@ -61,6 +61,22 @@ def _window(day: date | None, start: time | None, end: time | None):
     if start.tzinfo is not None or end.tzinfo is not None or start >= end:
         raise catalog.BookingError(422, "查询时段须为北京时间，开始早于结束且不跨零点")
     return datetime.combine(day, start, timeutil.tz()), datetime.combine(day, end, timeutil.tz())
+
+
+@router.post("/waitlist", response_model=WaitlistOut)
+def join_waitlist(body: WaitlistIn, user: Owner, session: SessionDep):
+    """重复加入返回原候补；候补不占座，转正后遵循原预约签到规则。"""
+    return service.join_waitlist(session, user.id, body)
+
+
+@router.get("/waitlist", response_model=list[WaitlistOut])
+def list_my_waitlist(user: Owner, session: SessionDep):
+    return service.list_waitlist(session, user.id)
+
+
+@router.post("/waitlist/{entry_id}/cancel", response_model=WaitlistOut)
+def leave_waitlist(entry_id: int, user: Owner, session: SessionDep):
+    return service.leave_waitlist(session, user.id, entry_id)
 
 
 @router.get("/rooms")

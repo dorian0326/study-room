@@ -59,6 +59,14 @@ ACTIVE_RESERVATION_STATUSES = (
 )
 
 
+class WaitlistStatus(StrEnum):
+    WAITING = "waiting"  # 排队中，不占用座位
+    PROMOTED = "promoted"  # 已自动生成正式预约
+    CANCELLED = "cancelled"  # 本人退出
+    EXPIRED = "expired"  # 所需时段已经结束
+    SKIPPED = "skipped"  # 递补时账号、禁约或预约冲突校验未通过
+
+
 class CancelType(StrEnum):
     NORMAL = "normal"  # 正常取消（>15min）
     LATE = "late"  # 违规取消（≤15min）

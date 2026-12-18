@@ -6,12 +6,13 @@
 """
 
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 from app.models import Notification, ViolationRecord
 from app.models import enums as E
+from app.schemas.admin import BusinessSettings
 from app.services import reservations as service
+from app.services import violations as violation_service
 
 
 def test_srs_ac03_no_show_expiry_must_notify_user(monkeypatch, session, booking, moment):
@@ -22,8 +23,9 @@ def test_srs_ac03_no_show_expiry_must_notify_user(monkeypatch, session, booking,
     monkeypatch.setattr(
         service,
         "get_business_settings",
-        lambda _: SimpleNamespace(no_show_after_minutes=15, violation_window_days=14),
+        lambda _: BusinessSettings(),
     )
+    monkeypatch.setattr(violation_service, "get_business_settings", lambda _: BusinessSettings())
     monkeypatch.setattr(service.audit, "record", Mock())
     # 第一次查询返回超时预约，座位同步时没有其他有效预约。
     session.scalars.side_effect = [[booking], []]

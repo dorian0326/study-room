@@ -1,4 +1,4 @@
-"""核心数据对象（DO-001 ~ DO-016，DO-005 区域与 DO-012 候补不单独建表）。"""
+"""核心数据对象（本轮演化新增 DO-012 候补记录，区域仍为座位属性）。"""
 
 from datetime import date, datetime, time
 
@@ -188,6 +188,42 @@ class Reservation(TimestampMixin, Base):
             sqlite_where=text("status IN ('RESERVED', 'ACTIVE', 'TEMP_LEAVE')"),
         ),
         Index("ix_reservations_user_start", "user_id", "start_time"),
+    )
+
+
+class WaitlistEntry(TimestampMixin, Base):
+    """候补与正式预约分开保存，避免把排队误算成占座或未签到违规。"""
+
+    __tablename__ = "waitlist_entries"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    seat_id: Mapped[int] = mapped_column(ForeignKey("seats.id", ondelete="CASCADE"))
+    start_time: Mapped[datetime] = mapped_column(LocalDateTime)
+    end_time: Mapped[datetime] = mapped_column(LocalDateTime)
+    status: Mapped[E.WaitlistStatus] = mapped_column(
+        str_enum(E.WaitlistStatus, "waitlist_status"), default=E.WaitlistStatus.WAITING
+    )
+    reservation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("reservations.id", ondelete="SET NULL"), unique=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(LocalDateTime)
+    reason: Mapped[str | None] = mapped_column(String(255))
+
+    seat: Mapped[Seat] = relationship()
+
+    __table_args__ = (
+        CheckConstraint("start_time < end_time", name="start_before_end"),
+        Index("ix_waitlist_fifo", "status", "created_at", "id"),
+        Index(
+            "uq_waitlist_waiting_user_slot",
+            "user_id",
+            "seat_id",
+            "start_time",
+            "end_time",
+            unique=True,
+            sqlite_where=text("status = 'waiting'"),
+        ),
     )
 
 

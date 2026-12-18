@@ -16,6 +16,8 @@ from app.models import (
     ArrivalRecord,
     AuditLog,
     CalendarDay,
+    Notification,
+    NotificationRetry,
     OpeningSchedule,
     Reservation,
     Restriction,
@@ -24,6 +26,7 @@ from app.models import (
     StudyRoom,
     User,
     ViolationRecord,
+    WaitlistEntry,
 )
 from app.models import enums as E
 from app.schemas.reservations import ReservationIn
@@ -490,3 +493,415 @@ def test_write_lock_error_is_retryable_and_same_key_can_recover(client, actors, 
             assert reserve(client, actors.a, seats.a, key=key).status_code == 201
         finally:
             event.remove(engine, "checkout", short_wait)
+
+
+# ---- 本轮演化：复用本文件已有的时钟、用户、座位和真实迁移数据库夹具 ----
+
+
+@pytest.fixture
+def third(actors, make_user, login, client):
+    headers = login(*make_user(student_no="20260003"))
+    return SimpleNamespace(
+        headers=headers, uid=client.get("/api/auth/me", headers=headers).json()["id"]
+    )
+
+
+def join(client, headers, seat, **kwargs):
+    return client.post("/api/waitlist", headers=headers, json=payload(seat, **kwargs))
+
+
+def test_waitlist_fifo_idempotency_and_privacy(client, actors, seats, third, api_db):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    first = join(client, actors.b, seats.a)
+    assert first.status_code == 200, first.text
+    second = join(client, third.headers, seats.a).json()
+    assert (first.json()["position"], second["position"]) == (1, 2)
+    assert join(client, actors.b, seats.a).json()["id"] == first.json()["id"]
+    assert count(api_db, WaitlistEntry) == 2
+    assert count(api_db, Reservation) == 1  # 排队本身不占座，不创建到达/违规记录
+    assert count(api_db, ArrivalRecord) == 1
+    assert count(api_db, ViolationRecord) == 0
+    assert client.get("/api/waitlist", headers=actors.a).json() == []
+    mine = client.get("/api/waitlist", headers=actors.b).json()
+    assert len(mine) == 1 and "user_id" not in mine[0]
+    assert client.post(f"/api/reservations/{rid}/cancel", headers=actors.a).status_code == 200
+    promoted = client.get("/api/waitlist", headers=actors.b).json()[0]
+    assert promoted["status"] == "promoted" and promoted["position"] is None
+    assert client.get("/api/waitlist", headers=third.headers).json()[0]["position"] == 1
+    # 原取消请求重试、后台重复扫描都不得重复递补或重复通知。
+    client.post(f"/api/reservations/{rid}/cancel", headers=actors.a)
+    with api_db() as s:
+        service.sweep_reservations(s)
+    assert count(api_db, Reservation) == 2
+    with api_db() as s:
+        messages = list(s.scalars(select(Notification).where(Notification.user_id == actors.b_id)))
+        assert len(messages) == 1 and "候补递补成功" in messages[0].content
+    assert (
+        client.post(f"/api/waitlist/{promoted['id']}/cancel", headers=actors.b).status_code == 409
+    )
+    assert (
+        client.post(
+            f"/api/reservations/{promoted['reservation_id']}/cancel", headers=actors.b
+        ).status_code
+        == 200
+    )
+    assert client.get("/api/waitlist", headers=third.headers).json()[0]["status"] == "promoted"
+
+
+def test_waitlist_withdraw_owned_and_repeatable(client, actors, seats, third):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    wid = join(client, actors.b, seats.a).json()["id"]
+    join(client, third.headers, seats.a)
+    path = f"/api/waitlist/{wid}/cancel"
+    assert client.post(path, headers=third.headers).status_code == 404
+    assert client.post(path, headers=actors.b).json()["status"] == "cancelled"
+    assert client.post(path, headers=actors.b).json()["status"] == "cancelled"
+    assert client.get("/api/waitlist", headers=third.headers).json()[0]["position"] == 1
+    client.post(f"/api/reservations/{rid}/cancel", headers=actors.a)
+    assert client.get("/api/waitlist", headers=actors.b).json()[0]["reservation_id"] is None
+    assert client.get("/api/waitlist", headers=third.headers).json()[0]["status"] == "promoted"
+
+
+@pytest.mark.parametrize(
+    "route", ["cancel", "change", "end", "no_show", "late_checkin", "temp_leave"]
+)
+def test_waitlist_all_release_paths(client, actors, seats, api_db, clock, route):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    wid = join(client, actors.b, seats.a).json()["id"]
+    if route == "cancel":
+        assert client.post(f"/api/reservations/{rid}/cancel", headers=actors.a).status_code == 200
+    elif route == "change":
+        assert (
+            client.patch(
+                f"/api/reservations/{rid}/seat", headers=actors.a, json={"seat_id": seats.b}
+            ).status_code
+            == 200
+        )
+    elif route in ("end", "temp_leave"):
+        clock.at = clock.at.replace(hour=9)
+        assert client.post(f"/api/reservations/{rid}/check-in", headers=actors.a).status_code == 200
+        if route == "end":
+            clock.at += timedelta(minutes=5)
+            assert (
+                client.post(
+                    f"/api/reservations/{rid}/end", headers=actors.a, json={"confirm": True}
+                ).status_code
+                == 200
+            )
+        else:
+            assert (
+                client.post(
+                    f"/api/reservations/{rid}/temporary-leave", headers=actors.a
+                ).status_code
+                == 200
+            )
+            clock.at += timedelta(minutes=31)
+            with api_db() as s:
+                service.sweep_reservations(s)
+    else:
+        clock.at = clock.at.replace(hour=9, minute=15, second=1)
+        if route == "late_checkin":
+            assert (
+                client.post(f"/api/reservations/{rid}/check-in", headers=actors.a).status_code
+                == 409
+            )
+        else:
+            with api_db() as s:
+                assert service.expire_due(s) == 1
+    # 先读数据库，防止 GET /waitlist 的补偿扫描掩盖释放入口未接入的问题。
+    with api_db() as s:
+        entry = s.get(WaitlistEntry, wid)
+        assert entry.status == E.WaitlistStatus.PROMOTED
+        booking = s.get(Reservation, entry.reservation_id)
+        assert booking.user_id == actors.b_id and booking.seat_id == seats.a
+        assert booking.start_time == max(datetime(2026, 11, 2, 9, tzinfo=timeutil.tz()), clock.at)
+        assert booking.end_time.hour == 10
+        assert s.scalar(select(ArrivalRecord).where(ArrivalRecord.reservation_id == booking.id))
+        assert (
+            s.scalar(
+                select(func.count())
+                .select_from(ViolationRecord)
+                .where(ViolationRecord.user_id == actors.b_id)
+            )
+            == 0
+        )
+    # 递补后按原签到流程可签到；超时递补不会生成一个已经过期的签到窗口。
+    clock.at = max(clock.at, datetime(2026, 11, 2, 9, tzinfo=timeutil.tz()))
+    assert (
+        client.post(f"/api/reservations/{booking.id}/check-in", headers=actors.b).status_code == 200
+    )
+
+
+@pytest.mark.parametrize("invalid", ["disabled", "restricted", "conflict"])
+def test_waitlist_revalidates_head_then_promotes_next(
+    client, actors, seats, third, api_db, clock, invalid
+):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    wid = join(client, actors.b, seats.a).json()["id"]
+    join(client, third.headers, seats.a)
+    with api_db() as s:
+        if invalid == "disabled":
+            s.get(User, actors.b_id).status = E.AccountStatus.DISABLED
+        elif invalid == "restricted":
+            s.add(
+                Restriction(
+                    user_id=actors.b_id,
+                    ban_days=1,
+                    warning_count=3,
+                    trigger_condition="测试禁约",
+                    start_at=clock.at,
+                    end_at=clock.at + timedelta(days=1),
+                )
+            )
+        s.commit()
+    if invalid == "conflict":
+        assert reserve(client, actors.b, seats.b).status_code == 201
+    client.post(f"/api/reservations/{rid}/cancel", headers=actors.a)
+    with api_db() as s:
+        assert s.get(WaitlistEntry, wid).status == E.WaitlistStatus.SKIPPED
+        assert s.get(WaitlistEntry, wid).reason
+    assert client.get("/api/waitlist", headers=third.headers).json()[0]["status"] == "promoted"
+
+
+@pytest.mark.parametrize("blocked", ["seat", "room", "schedule"])
+def test_waitlist_revalidates_resource(client, actors, seats, api_db, blocked):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    wid = join(client, actors.b, seats.a).json()["id"]
+    with api_db() as s:
+        if blocked == "seat":
+            s.get(Seat, seats.a).status = E.SeatStatus.MAINTENANCE
+        elif blocked == "room":
+            s.get(StudyRoom, seats.room).status = E.RoomStatus.CLOSED
+        else:
+            for row in s.scalars(
+                select(OpeningSchedule).where(OpeningSchedule.room_id == seats.room)
+            ):
+                row.enabled = False
+        s.commit()
+    client.post(f"/api/reservations/{rid}/cancel", headers=actors.a)
+    with api_db() as s:
+        assert s.get(WaitlistEntry, wid).status == E.WaitlistStatus.SKIPPED
+        assert s.get(WaitlistEntry, wid).reservation_id is None
+
+
+def test_waitlist_expiry_without_penalty(client, actors, seats, api_db, clock):
+    reserve(client, actors.a, seats.a)
+    wid = join(client, actors.b, seats.a).json()["id"]
+    clock.at = clock.at.replace(hour=10)
+    with api_db() as s:
+        service.sweep_reservations(s)
+    with api_db() as s:
+        assert s.get(WaitlistEntry, wid).status == E.WaitlistStatus.EXPIRED
+        assert (
+            s.scalar(
+                select(func.count())
+                .select_from(ViolationRecord)
+                .where(ViolationRecord.user_id == actors.b_id)
+            )
+            == 0
+        )
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("free", 409),
+        ("past", 422),
+        ("advance", 422),
+        ("reversed", 422),
+        ("naive", 422),
+        ("cross_day", 422),
+        ("missing_seat", 422),
+        ("missing", 404),
+        ("closed_hours", 422),
+        ("own_conflict", 409),
+        ("restricted", 403),
+    ],
+)
+def test_waitlist_rejects_invalid_join(client, actors, seats, api_db, clock, case, expected):
+    body = payload(seats.a)
+    if case == "past":
+        body["start_time"] = "2026-11-02T07:00:00+08:00"
+    elif case == "advance":
+        body = payload(seats.a, "2026-11-04T09:00:00+08:00", "2026-11-04T10:00:00+08:00")
+    elif case == "reversed":
+        body["end_time"] = body["start_time"]
+    elif case == "naive":
+        body["start_time"] = "2026-11-02T09:00:00"
+    elif case == "cross_day":
+        body["end_time"] = "2026-11-03T10:00:00+08:00"
+    elif case == "missing_seat":
+        body.pop("seat_id")
+        body.update(room_id=seats.room, zone_type="quiet")
+    elif case == "missing":
+        body["seat_id"] = 999999
+    elif case == "closed_hours":
+        body = payload(seats.a, "2026-11-02T23:00:00+08:00", "2026-11-02T23:45:00+08:00")
+    elif case == "own_conflict":
+        reserve(client, actors.b, seats.b)
+        reserve(client, actors.a, seats.a)
+    elif case == "restricted":
+        with api_db() as s:
+            s.add(
+                Restriction(
+                    user_id=actors.b_id,
+                    ban_days=1,
+                    warning_count=3,
+                    trigger_condition="测试禁约",
+                    start_at=clock.at,
+                    end_at=clock.at + timedelta(days=1),
+                )
+            )
+            s.commit()
+    response = client.post("/api/waitlist", headers=actors.b, json=body)
+    assert response.status_code == expected, response.text
+    assert count(api_db, WaitlistEntry) == 0
+
+
+def test_waitlist_permissions(client, seats, make_user, login):
+    assert client.get("/api/waitlist").status_code == 401
+    ops = login(*make_user(student_no="O0000001", roles=("ops",)))
+    assert client.get("/api/waitlist", headers=ops).status_code == 403
+    assert join(client, ops, seats.a).status_code == 403
+    assert client.post("/api/waitlist/1/cancel", headers=ops).status_code == 403
+
+
+def test_waitlist_partial_overlap_keeps_waiting_and_adjacent_slots_promote(
+    client, actors, seats, third, api_db
+):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    # 候补需求覆盖 09–11，10–11 的另一有效预约不能被递补覆盖。
+    assert (
+        reserve(
+            client,
+            actors.a,
+            seats.a,
+            body=payload(seats.a, "2026-11-02T10:00:00+08:00", "2026-11-02T11:00:00+08:00"),
+        ).status_code
+        == 201
+    )
+    wid = join(client, actors.b, seats.a, end="2026-11-02T11:00:00+08:00").json()["id"]
+    join(client, third.headers, seats.a)
+    client.post(f"/api/reservations/{rid}/cancel", headers=actors.a)
+    with api_db() as s:
+        assert s.get(WaitlistEntry, wid).status == E.WaitlistStatus.WAITING
+    # 较早候补暂不能完整满足时，后面的 09–10 需求仍可安全递补。
+    assert client.get("/api/waitlist", headers=third.headers).json()[0]["status"] == "promoted"
+
+
+def test_waitlist_concurrent_join_and_cancel_no_double_allocation(client, actors, seats, api_db):
+    from app.schemas.reservations import WaitlistIn
+
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    barrier = Barrier(2)
+
+    def enqueue():
+        with api_db() as s:
+            barrier.wait(timeout=10)
+            return service.join_waitlist(s, actors.b_id, WaitlistIn(**payload(seats.a))).id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(lambda _: enqueue(), range(2)))
+    assert ids[0] == ids[1] and count(api_db, WaitlistEntry) == 1
+    barrier = Barrier(2)
+
+    def cancel_once():
+        with api_db() as s:
+            barrier.wait(timeout=10)
+            return service.cancel(s, actors.a_id, rid).status
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert (
+            list(pool.map(lambda _: cancel_once(), range(2))) == [E.ReservationStatus.CANCELLED] * 2
+        )
+    assert count(api_db, Reservation) == 2
+    assert count(api_db, ArrivalRecord) == 2
+
+
+def test_waitlist_promotion_failure_rolls_back_release(client, actors, seats, api_db, monkeypatch):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    wid = join(client, actors.b, seats.a).json()["id"]
+
+    def failed_book(*args, **kwargs):
+        raise RuntimeError("模拟递补写入故障")
+
+    monkeypatch.setattr(service, "_book", failed_book)
+    with api_db() as s, pytest.raises(RuntimeError, match="模拟递补"):
+        service.cancel(s, actors.a_id, rid)
+    with api_db() as s:
+        assert s.get(Reservation, rid).status == E.ReservationStatus.RESERVED
+        assert s.get(WaitlistEntry, wid).status == E.WaitlistStatus.WAITING
+    assert count(api_db, Reservation) == 1
+
+
+def test_waitlist_failed_notification_retries_without_duplicate_booking(
+    client, actors, seats, api_db, monkeypatch, clock
+):
+    from app.services import notifications
+
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    wid = join(client, actors.b, seats.a).json()["id"]
+    original = notifications.create_notification
+    # 通知模块持有导入时绑定的 now，故障重试也必须使用同一个测试时钟。
+    monkeypatch.setattr(notifications, "now", lambda: clock.at)
+
+    def failing_sender(*args, **kwargs):
+        if kwargs["user_id"] == actors.b_id:
+            raise RuntimeError("模拟通知失败")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(notifications, "create_notification", failing_sender)
+    assert client.post(f"/api/reservations/{rid}/cancel", headers=actors.a).status_code == 200
+    with api_db() as s:
+        assert s.get(WaitlistEntry, wid).status == E.WaitlistStatus.PROMOTED
+    assert count(api_db, NotificationRetry) == 1 and count(api_db, Reservation) == 2
+    monkeypatch.setattr(notifications, "create_notification", original)
+    with api_db() as s:
+        assert notifications.retry_pending(s, at=clock.at + timedelta(seconds=2)) == 1
+    with api_db() as s:
+        assert notifications.retry_pending(s, at=clock.at + timedelta(seconds=3)) == 0
+        assert (
+            len(list(s.scalars(select(Notification).where(Notification.user_id == actors.b_id))))
+            == 1
+        )
+    assert count(api_db, NotificationRetry) == 0 and count(api_db, Reservation) == 2
+
+
+def test_waitlist_new_booking_cannot_overtake_queue(client, actors, seats, third, api_db):
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    wid = join(client, actors.b, seats.a).json()["id"]
+    # 模拟一次已释放但尚未来得及扫描的空位，验证普通预约入口会先处理候补。
+    with api_db() as s:
+        s.get(Reservation, rid).status = E.ReservationStatus.CANCELLED
+        s.commit()
+    response = reserve(client, third.headers, seats.a)
+    assert response.status_code == 409
+    # 被拒请求整体回滚；之后的正常队列扫描须仍能完成递补。
+    saved = client.get("/api/waitlist", headers=actors.b).json()[0]
+    assert saved["id"] == wid and saved["status"] == "promoted"
+    assert count(api_db, Reservation) == 2
+
+
+def test_waitlist_background_recovery_and_existing_data_upgrade(
+    client, actors, seats, api_db, tmp_path
+):
+    from alembic import command
+
+    from tests.conftest import alembic_cfg
+
+    rid = reserve(client, actors.a, seats.a).json()["id"]
+    cfg = alembic_cfg(f"sqlite:///{tmp_path}/api.db")
+    # 回到上一轮版本再升级，确认已有预约、到达记录和通知不受新增表影响。
+    command.downgrade(cfg, "0009")
+    command.upgrade(cfg, "head")
+    assert count(api_db, Reservation) == count(api_db, ArrivalRecord) == 1
+    assert count(api_db, Notification) == 1
+    wid = join(client, actors.b, seats.a).json()["id"]
+    with api_db() as s:
+        s.get(Reservation, rid).status = E.ReservationStatus.CANCELLED
+        s.commit()
+    with api_db() as s:
+        service.sweep_reservations(s)
+    with api_db() as s:
+        assert s.get(WaitlistEntry, wid).status == E.WaitlistStatus.PROMOTED
+    assert count(api_db, Reservation) == 2

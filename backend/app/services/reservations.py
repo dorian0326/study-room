@@ -19,12 +19,26 @@ from sqlalchemy.orm import Session
 
 from app import timeutil
 from app.db import transaction
-from app.models import ArrivalRecord, Reservation, Restriction, Seat, User, ViolationRecord
+from app.models import (
+    ArrivalRecord,
+    Reservation,
+    Restriction,
+    Seat,
+    User,
+    ViolationRecord,
+    WaitlistEntry,
+)
 from app.models import enums as E
-from app.schemas.reservations import CheckInIn, ReservationIn, ReservationOut
-from app.services import audit
+from app.schemas.reservations import (
+    CheckInIn,
+    ReservationIn,
+    ReservationOut,
+    WaitlistIn,
+    WaitlistOut,
+)
+from app.services import audit, waitlist
 from app.services.availability import BLOCKED_SEAT_STATUSES, BookingError, covers, overlapping
-from app.services.notifications import create_notification
+from app.services.notifications import create_notification, notify
 from app.services.settings import get_business_settings
 from app.services.violations import archive_expired_violations, record_violation
 
@@ -97,10 +111,14 @@ def _check_slot(
     end: datetime,
     user_id: int,
     excluding: int | None = None,
+    *,
+    check_occupancy: bool = True,
 ) -> None:
     if not covers(session, seat.room_id, start, end):
         raise BookingError(422, "时段须完整落在自习室开放时间内（06:00–23:30，不跨零点）")
-    if any(r.id != excluding for r in overlapping(session, seat.id, start, end)):
+    if check_occupancy and any(
+        r.id != excluding for r in overlapping(session, seat.id, start, end)
+    ):
         raise BookingError(409, "该座位在所选时段已被预约，请重新选择")
     # HD-35：同一用户同一时段只可占用一个座位；相邻、不重叠时段可以预约。
     if (
@@ -178,7 +196,7 @@ def _sync_seat(session: Session, seat: Seat, at: datetime) -> None:
 def _record_violation(
     session: Session, reservation: Reservation, kind: E.ViolationType, at: datetime
 ) -> None:
-    # 唯一行为去重在同一个写事务内完成；#19 可消费这些记录执行处罚与申诉。
+    # 请求与后台均复用同一处罚实现；调用方已持有写锁。
     if (
         session.scalar(
             select(ViolationRecord.id)
@@ -191,28 +209,14 @@ def _record_violation(
         is not None
     ):
         return
-    days = get_business_settings(session).violation_window_days
-    previous = session.scalar(
-        select(ViolationRecord)
-        .where(
-            ViolationRecord.user_id == reservation.user_id,
-            ViolationRecord.state == E.ViolationState.ACTIVE,
-            ViolationRecord.period_start <= at,
-            ViolationRecord.period_start > at - timedelta(days=days),
-        )
-        .order_by(ViolationRecord.period_start.desc(), ViolationRecord.period_seq.desc())
-    )
-    violation = ViolationRecord(
+    violation = record_violation(
+        session,
         user_id=reservation.user_id,
         reservation_id=reservation.id,
         violation_type=kind,
         occurred_at=at,
-        period_start=previous.period_start if previous else at,
-        period_seq=previous.period_seq + 1 if previous else 1,
         description="开始前15分钟内取消" if kind == E.ViolationType.LATE_CANCEL else "超窗未签到",
     )
-    session.add(violation)
-    session.flush()
     audit.record(
         session,
         operator=None,
@@ -228,9 +232,19 @@ def _overdue(reservation: Reservation, at: datetime, grace: int) -> bool:
 
 
 def _expire_one(session: Session, reservation: Reservation, at: datetime) -> None:
+    if reservation.status != E.ReservationStatus.RESERVED:
+        return
     reservation.status = E.ReservationStatus.EXPIRED
     reservation.expire_reason = "no_show"
     _record_violation(session, reservation, E.ViolationType.NO_SHOW, at)
+    notify(
+        session,
+        user_id=reservation.user_id,
+        notification_type=E.NotificationType.SYSTEM,
+        content=f"预约 {reservation.reservation_no} 因未签到已自动释放。",
+        idempotency_key=f"reservation:{reservation.id}:no-show-released",
+        sender=create_notification,
+    )
     _sync_seat(session, reservation.seat, at)
 
 
@@ -247,6 +261,8 @@ def _expire_due(session: Session, at: datetime) -> int:
     )
     for reservation in candidates:
         _expire_one(session, reservation, at)
+    # 即使本次没有超时预约，也先兑现已存在的候补，避免新预约插队。
+    _promote_waitlist(session, at)
     return len(candidates)
 
 
@@ -308,6 +324,54 @@ def _pick_seat_for_zone(
     raise BookingError(409, "该区域在所选时段已约满，请换时段或区域")
 
 
+def _book(
+    session: Session,
+    user_id: int,
+    seat: Seat,
+    start: datetime,
+    end: datetime,
+    at: datetime,
+    *,
+    key: str | None = None,
+    fingerprint: str | None = None,
+    waitlisted: bool = False,
+) -> Reservation:
+    """普通预约与候补递补共用建单、到达记录和通知，调用前完成业务校验。"""
+    # 与 #33 一致：预约号带时间前缀，便于人工排查。
+    reservation = Reservation(
+        reservation_no=f"SR{at:%Y%m%d%H%M%S}{uuid4().hex[:6].upper()}",
+        user_id=user_id,
+        room_id=seat.room_id,
+        seat=seat,
+        start_time=start,
+        end_time=end,
+        idempotency_key=key,
+        request_fingerprint=fingerprint,
+    )
+    session.add(reservation)
+    session.flush()
+    # 预先占位到达记录，供签到与门禁更新。
+    session.add(
+        ArrivalRecord(
+            reservation_id=reservation.id,
+            user_id=user_id,
+            seat_id=seat.id,
+            arrival_status=E.ArrivalStatus.ABSENT,
+        )
+    )
+    deliver = notify if waitlisted else create_notification
+    prefix = "候补递补成功" if waitlisted else "预约成功"
+    deliver(
+        session,
+        user_id=user_id,
+        notification_type=E.NotificationType.RESERVATION_CONFIRMED,
+        content=(f"{prefix}：{seat.room.name} {seat.code}，{start:%Y-%m-%d %H:%M}–{end:%H:%M}。"),
+        idempotency_key=f"reservation:{reservation.id}:confirmed",
+    )
+    _sync_seat(session, seat, at)
+    return reservation
+
+
 def create(
     source: Session, user_id: int, body: ReservationIn, key: str | None
 ) -> tuple[ReservationOut, bool]:
@@ -348,39 +412,16 @@ def create(
             seat = _pick_seat_for_zone(
                 session, body.room_id, body.zone_type, body.start_time, body.end_time, user_id
             )
-        # 与 #33 一致：预约号带时间前缀，便于人工排查。
-        reservation = Reservation(
-            reservation_no=f"SR{at:%Y%m%d%H%M%S}{uuid4().hex[:6].upper()}",
-            user_id=user_id,
-            room_id=seat.room_id,
-            seat=seat,
-            start_time=body.start_time,
-            end_time=body.end_time,
-            idempotency_key=key,
-            request_fingerprint=fingerprint,
-        )
-        session.add(reservation)
-        session.flush()
-        # 预先占位到达记录，供签到与门禁更新。
-        session.add(
-            ArrivalRecord(
-                reservation_id=reservation.id,
-                user_id=user_id,
-                seat_id=seat.id,
-                arrival_status=E.ArrivalStatus.ABSENT,
-            )
-        )
-        create_notification(
+        reservation = _book(
             session,
-            user_id=user_id,
-            notification_type=E.NotificationType.RESERVATION_CONFIRMED,
-            content=(
-                f"预约成功：{seat.room.name} {seat.code}，"
-                f"{body.start_time:%Y-%m-%d %H:%M}–{body.end_time:%H:%M}。"
-            ),
-            idempotency_key=f"reservation:{reservation.id}:confirmed",
+            user_id,
+            seat,
+            body.start_time,
+            body.end_time,
+            at,
+            key=key,
+            fingerprint=fingerprint,
         )
-        _sync_seat(session, seat, at)
         return reservation_out(session, reservation), False
 
 
@@ -394,6 +435,7 @@ def change_seat(source: Session, user_id: int, rid: int, sid: int) -> Reservatio
         if _overdue(reservation, at, get_business_settings(session).no_show_after_minutes):
             raise BookingError(409, "预约已超过签到窗口，无法换座")
         _restriction(session, user_id, at)
+        _promote_waitlist(session, at)
         seat = _seat(session, sid)
         _check_slot(session, seat, reservation.start_time, reservation.end_time, user_id, rid)
         original = reservation.seat
@@ -401,6 +443,7 @@ def change_seat(source: Session, user_id: int, rid: int, sid: int) -> Reservatio
         reservation.seat_id, reservation.room_id = seat.id, seat.room_id
         _sync_seat(session, original, at)
         _sync_seat(session, seat, at)
+        _promote_waitlist(session, at)
         return reservation_out(session, reservation)
 
 
@@ -422,16 +465,18 @@ def cancel(source: Session, user_id: int, rid: int) -> ReservationOut:
         reservation.cancel_type = E.CancelType.LATE if late else E.CancelType.NORMAL
         reservation.cancelled_at = at
         reservation.cancel_reason = "本人取消预约"
-        create_notification(
+        notify(
             session,
             user_id=user_id,
             notification_type=E.NotificationType.SYSTEM,
             content=f"预约 {reservation.reservation_no} 已取消。",
             idempotency_key=f"reservation:{reservation.id}:cancelled",
+            sender=create_notification,
         )
         if late:
             _record_violation(session, reservation, E.ViolationType.LATE_CANCEL, at)
         _sync_seat(session, reservation.seat, at)
+        _promote_waitlist(session, at)
         return reservation_out(session, reservation)
 
 
@@ -459,6 +504,7 @@ def check_in(
         settings = get_business_settings(session)
         if _overdue(reservation, at, settings.no_show_after_minutes):
             _expire_one(session, reservation, at)
+            _promote_waitlist(session, at)
             expired = True
         else:
             _seat(session, seat.id)
@@ -684,6 +730,7 @@ def end_use(
             content=f"已结束本次连续使用，共计约 {total_seconds // 60} 分钟。",
             idempotency_key=f"reservation:{first.id}:ended:{moment.isoformat()}",
         )
+        _promote_waitlist(session, moment)
         return chain, total_seconds // 60
 
 
@@ -711,40 +758,7 @@ def sweep_reservations(session: Session, moment: datetime | None = None) -> dict
         for restriction in expired_restrictions:
             restriction.status = E.RestrictionStatus.EXPIRED
 
-        pending = list(
-            session.scalars(
-                select(Reservation).where(
-                    Reservation.status == E.ReservationStatus.RESERVED,
-                    Reservation.start_time
-                    <= moment - timedelta(minutes=settings.no_show_after_minutes),
-                )
-            )
-        )
-        for reservation in pending:
-            reservation.status = E.ReservationStatus.EXPIRED
-            reservation.expire_reason = "no_show"
-            arrival = session.scalar(
-                select(ArrivalRecord).where(ArrivalRecord.reservation_id == reservation.id)
-            )
-            if arrival is not None:
-                arrival.arrival_status = E.ArrivalStatus.ABSENT
-            record_violation(
-                session,
-                user_id=reservation.user_id,
-                violation_type=E.ViolationType.NO_SHOW,
-                reservation_id=reservation.id,
-                description="预约开始后未在签到期限内到达，系统自动释放时段。",
-                occurred_at=moment,
-            )
-            create_notification(
-                session,
-                user_id=reservation.user_id,
-                notification_type=E.NotificationType.SYSTEM,
-                content=f"预约 {reservation.reservation_no} 因未签到已自动释放。",
-                idempotency_key=f"reservation:{reservation.id}:no-show-released",
-            )
-            _sync_seat(session, reservation.seat, moment)
-            counts["no_show"] += 1
+        counts["no_show"] = _expire_due(session, moment)
 
         active = list(
             session.scalars(
@@ -844,5 +858,67 @@ def sweep_reservations(session: Session, moment: datetime | None = None) -> dict
             )
             counts["reminders"] += 1
         counts["archived_violations"] = archive_expired_violations(session, moment)
+        _promote_waitlist(session, moment)
 
     return counts
+
+
+def _promote_waitlist(session: Session, at: datetime) -> int:
+    """事务内适配器：队列不依赖预约服务，业务校验仍归预约服务负责。"""
+
+    def reserve(entry: WaitlistEntry, start: datetime) -> int:
+        _user(session, entry.user_id)
+        _restriction(session, entry.user_id, at)
+        seat = _seat(session, entry.seat_id)
+        _check_slot(session, seat, start, entry.end_time, entry.user_id)
+        return _book(
+            session,
+            entry.user_id,
+            seat,
+            start,
+            entry.end_time,
+            at,
+            waitlisted=True,
+        ).id
+
+    return waitlist.promote(session, at, reserve)
+
+
+def join_waitlist(source: Session, user_id: int, body: WaitlistIn) -> WaitlistOut:
+    with write_transaction(source) as session:
+        at = now()
+        _user(session, user_id)
+        _restriction(session, user_id, at)
+        settings = get_business_settings(session)
+        if body.start_time < at:
+            raise BookingError(422, "候补开始时间不能早于当前时间")
+        if body.start_time.date() > at.date() + timedelta(
+            days=min(settings.advance_booking_days, 1)
+        ):
+            raise BookingError(422, "最多提前1天候补，请调整日期")
+        _expire_due(session, at)
+        seat = _seat(session, body.seat_id)
+        # 入队允许座位被占用，但仍检查开放时间及本人预约冲突。
+        _check_slot(session, seat, body.start_time, body.end_time, user_id, check_occupancy=False)
+        return waitlist.enqueue(session, user_id, body, at)
+
+
+def list_waitlist(source: Session, user_id: int) -> list[WaitlistOut]:
+    with write_transaction(source) as session:
+        _expire_due(session, now())  # 查询补偿，后台扫描暂停时也能更新队列
+        return [
+            waitlist.entry_out(session, item)
+            for item in session.scalars(
+                select(WaitlistEntry)
+                .where(WaitlistEntry.user_id == user_id)
+                .order_by(WaitlistEntry.created_at.desc(), WaitlistEntry.id.desc())
+            )
+        ]
+
+
+def leave_waitlist(source: Session, user_id: int, entry_id: int) -> WaitlistOut:
+    with write_transaction(source) as session:
+        # 先处理本人的退出请求，再扫描其余队列，避免在退出请求中将本人转正。
+        result = waitlist.withdraw(session, user_id, entry_id, now())
+        _expire_due(session, now())
+        return result

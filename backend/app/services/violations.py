@@ -13,7 +13,7 @@ from app.models.enums import (
     ViolationState,
     ViolationType,
 )
-from app.services.notifications import create_notification
+from app.services.notifications import notify
 from app.services.settings import get_business_settings
 from app.timeutil import now
 
@@ -160,7 +160,7 @@ def record_violation(
     )
     session.add(violation)
     session.flush()
-    create_notification(
+    notify(
         session,
         user_id=user_id,
         notification_type=NotificationType.VIOLATION,
