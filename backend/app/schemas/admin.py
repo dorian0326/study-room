@@ -32,6 +32,9 @@ class BusinessSettings(BaseModel):
     )
     penalty_threshold_step: int = Field(2, ge=0, le=50, description="每升一档阈值增加（P-014）")
     penalty_days_per_tier: int = Field(1, ge=1, le=30, description="第 k 档禁约 k×该值 天（P-014）")
+    waitlist_offer_minutes: int = Field(
+        5, ge=1, le=60, description="候补转正确认窗口分钟数（v1.1 演化）"
+    )
     opening_earliest: time = Field(time(6, 0), description="开放时段最早开始（BR-006）")
     opening_latest: time = Field(time(23, 30), description="开放时段最晚结束（BR-006）")
 

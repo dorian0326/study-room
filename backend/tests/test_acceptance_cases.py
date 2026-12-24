@@ -232,6 +232,9 @@ def test_case_004_temp_leave_timeout_releases_once_with_one_violation(
     with api_db() as s:
         first = sweep_reservations(s, moment)
         second = sweep_reservations(s, moment + timedelta(minutes=1))
+        from app.services.outbox import dispatch_pending
+
+        dispatch_pending(s)  # Worker 投递通知事件
         saved = s.get(Reservation, rid)
         violations = list(
             s.scalars(select(ViolationRecord).where(ViolationRecord.reservation_id == rid))

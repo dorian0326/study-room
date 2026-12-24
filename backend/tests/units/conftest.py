@@ -45,6 +45,7 @@ def seat():
         code="A01",
         zone_type=E.ZoneType.QUIET,
         status=E.SeatStatus.AVAILABLE,
+        version=1,
         has_power=True,
         by_window=True,
         accessible=False,
@@ -63,6 +64,7 @@ def booking(seat, moment):
         start_time=moment + timedelta(hours=1),
         end_time=moment + timedelta(hours=2),
         status=E.ReservationStatus.RESERVED,
+        version=1,
     )
 
 
@@ -96,4 +98,8 @@ def service_env(monkeypatch, session, moment, seat, booking):
         checkin_open_before_minutes=15,
     )
     monkeypatch.setattr(reservations, "get_business_settings", lambda _: settings)
+    monkeypatch.setattr(reservations, "settings_for_policy_version", lambda *_: settings)
+    monkeypatch.setattr(reservations, "current_policy_version", lambda _: SimpleNamespace(id=1))
+    mocks.waitlist_service = Mock()
+    monkeypatch.setattr(reservations, "waitlist_service", mocks.waitlist_service)
     return mocks

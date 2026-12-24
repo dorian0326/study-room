@@ -25,11 +25,14 @@ def test_srs_br095_no_show_must_apply_penalty_tier(
     previous = SimpleNamespace(
         period_start=moment - timedelta(days=1),
         period_seq=warning_count - 1,
+        occurred_at=moment - timedelta(days=1),
     )
     monkeypatch.setattr(service, "get_business_settings", lambda _: BusinessSettings())
+    monkeypatch.setattr(service, "settings_for_policy_version", lambda *_: BusinessSettings())
+    monkeypatch.setattr(service, "waitlist_service", Mock())
     monkeypatch.setattr(service.audit, "record", Mock())
-    # 没有当前预约的重复违规；同一统计周期已有前 warning_count-1 次警告。
-    session.scalar.side_effect = [None, previous]
+    # 统一纪律入口查询顺序：重复违规、上一条违规、周期内已计数次数。
+    session.scalar.side_effect = [None, previous, warning_count - 1, None]
     session.scalars.side_effect = [[booking], []]
 
     service._expire_due(session, moment)

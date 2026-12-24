@@ -86,6 +86,8 @@ class SeatIn(BaseModel):
     by_window: bool = False
     accessible: bool = False
     status: SeatStatus = SeatStatus.AVAILABLE
+    # 乐观锁：编辑时回传当前版本，冲突返回 409（GAP-A01）。
+    version: int | None = None
 
 
 class SeatOut(SeatIn):

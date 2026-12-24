@@ -218,6 +218,9 @@ def test_late_gate_event_is_linked_not_applied_and_notifies_user(
         )
         result = gate_service.process_gate_event(session, body)
         duplicate = gate_service.process_gate_event(session, body)
+        from app.services.outbox import dispatch_pending
+
+        dispatch_pending(session)  # Worker 投递通知事件
         saved_reservation = session.get(Reservation, reservation_data["id"])
         gate_record = session.scalar(
             select(EntryExitRecord).where(EntryExitRecord.external_id == body.external_id)

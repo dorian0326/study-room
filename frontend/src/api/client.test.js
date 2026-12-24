@@ -35,7 +35,7 @@ describe('api', () => {
     })
     await expect(api('/auth/me')).resolves.toEqual({ ok: true })
     const [url, options] = fetchMock.mock.calls[0]
-    expect(url).toBe('/api/auth/me')
+    expect(url).toBe('/api/v1/auth/me')
     expect(options.headers.Authorization).toBe('Bearer abc')
   })
 

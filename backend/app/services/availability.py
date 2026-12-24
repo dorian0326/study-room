@@ -5,7 +5,7 @@ from datetime import date, datetime, time
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from app.models import CalendarDay, OpeningSchedule, Reservation, Seat, StudyRoom
+from app.models import CalendarDay, OpeningSchedule, Reservation, Seat, StudyRoom, WaitlistEntry
 from app.models import enums as E
 from app.schemas.reservations import OpeningWindow, PublicRoom, PublicSeat
 from app.services.settings import get_business_settings
@@ -102,7 +102,21 @@ def seat_status(
         r.status in (E.ReservationStatus.ACTIVE, E.ReservationStatus.TEMP_LEAVE) for r in bookings
     ):
         return E.SeatStatus.IN_USE
-    return E.SeatStatus.RESERVED if bookings else E.SeatStatus.AVAILABLE
+    if bookings:
+        return E.SeatStatus.RESERVED
+    # 候补确认窗口内的 OFFERED 持有对他人显示为已占用。
+    hold_end = end if end is not None else start
+    offered = session.scalar(
+        select(WaitlistEntry.id)
+        .where(
+            WaitlistEntry.seat_id == seat.id,
+            WaitlistEntry.status == E.WaitlistStatus.OFFERED,
+            WaitlistEntry.start_time < hold_end,
+            WaitlistEntry.end_time > start,
+        )
+        .limit(1)
+    )
+    return E.SeatStatus.RESERVED if offered is not None else E.SeatStatus.AVAILABLE
 
 
 def room_list(session: Session, day: date) -> list[PublicRoom]:
