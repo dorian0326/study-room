@@ -15,6 +15,7 @@ from app.models import enums as E
 from app.models.enums import AuditOpType
 from app.schemas.workflows import SeatImportIn, SeatIn, SeatMaintenanceIn, SeatOut, SeatStatusOut
 from app.services import audit
+from app.services import waitlist as waitlist_service
 from app.services.notifications import create_notification
 from app.timeutil import now
 
@@ -86,6 +87,7 @@ def _cancel_for_maintenance(session: SessionDep, seat: Seat, operator: User, rea
             idempotency_key=f"reservation:{reservation.id}:maintenance-cancelled",
         )
     # 维护原因写入独立审计事件，避免仅凭状态变更丢失操作背景。
+    waitlist_service.cancel_for_seat(session, seat.id, "座位进入维护")
     audit.record(
         session,
         operator=operator,
@@ -140,11 +142,14 @@ def update_seat(
     seat = session.get(Seat, seat_id)
     if seat is None or seat.room_id != room_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "座位不存在")
+    if body.version is not None and body.version != seat.version:
+        raise HTTPException(status.HTTP_409_CONFLICT, "座位已被其他管理员修改，请刷新后重试")
     before = _dump_seat(seat)
     try:
         with transaction(session):
-            for field, value in body.model_dump().items():
+            for field, value in body.model_dump(exclude={"version"}).items():
                 setattr(seat, field, value)
+            seat.version += 1
             seat.status_changed_at = now()
             # 完整更新接口若直接将座位置为维护，也执行与状态专用接口相同的预约取消流程。
             if body.status == E.SeatStatus.MAINTENANCE and before["status"] != body.status.value:
@@ -174,6 +179,7 @@ def set_seat_status(
             raise HTTPException(status.HTTP_404_NOT_FOUND, "座位不存在")
         before = _dump_seat(seat)
         seat.status = body.status
+        seat.version += 1
         seat.status_changed_at = now()
         cancelled = 0
         if body.status == E.SeatStatus.MAINTENANCE:

@@ -76,6 +76,8 @@ class ChangeSeatIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     seat_id: int = Field(gt=0)
+    # 乐观锁：传入预约当前版本，版本不一致返回 409（GAP-A01）。
+    expected_version: int | None = Field(None, gt=0)
 
 
 class CheckInIn(BaseModel):
@@ -111,3 +113,39 @@ class ReservationOut(BaseModel):
     arrived_at: datetime | None
     checkin_opens_at: datetime
     checkin_closes_at: datetime
+    version: int = 1
+    policy_version_id: int | None = None
+
+
+class WaitlistIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seat_id: int = Field(gt=0)
+    start_time: AwareDatetime
+    end_time: AwareDatetime
+
+    @model_validator(mode="after")
+    def validate_window(self):
+        self.start_time = self.start_time.astimezone(tz())
+        self.end_time = self.end_time.astimezone(tz())
+        if self.start_time >= self.end_time:
+            raise ValueError("开始时间必须早于结束时间")
+        if self.start_time.date() != self.end_time.date():
+            raise ValueError("候补不可跨零点")
+        return self
+
+
+class WaitlistOut(BaseModel):
+    id: int
+    user_id: int
+    room_id: int
+    room_name: str
+    seat_id: int
+    seat_code: str
+    start_time: datetime
+    end_time: datetime
+    status: str
+    position: int | None
+    offer_expires_at: datetime | None
+    reservation_id: int | None
+    created_at: datetime

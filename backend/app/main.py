@@ -20,6 +20,7 @@ from app.api import (
     ops_system,
     reports,
     reservations,
+    waitlist,
 )
 from app.config import get_settings
 from app.metrics import MetricsMiddleware
@@ -35,6 +36,10 @@ async def lifespan(_: FastAPI):
     settings = get_settings()
     stop = asyncio.Event()
     tasks = []
+    # v1.1 演化：后台工作默认由独立 Worker 进程承担；仅本地开发开关开启时内嵌。
+    if not settings.run_background_in_web:
+        yield
+        return
     if settings.reservation_sweep_interval_seconds > 0:
         tasks.append(asyncio.create_task(reservation_worker.run(stop)))
     if settings.backup_interval_seconds > 0 or settings.log_purge_interval_seconds > 0:
@@ -65,17 +70,25 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.include_router(health.router, prefix="/api")
-    app.include_router(auth.router, prefix="/api")
-    app.include_router(admin_users.router, prefix="/api")
-    app.include_router(admin_config.router, prefix="/api")
-    app.include_router(ops_logs.router, prefix="/api")
-    app.include_router(ops_system.router, prefix="/api")
-    app.include_router(reservations.router, prefix="/api")
-    app.include_router(gate.router, prefix="/api")
-    app.include_router(admin_seats.router, prefix="/api")
-    app.include_router(admin_violations.router, prefix="/api")
-    app.include_router(reports.router, prefix="/api")
+    routers = [
+        health.router,
+        auth.router,
+        admin_users.router,
+        admin_config.router,
+        ops_logs.router,
+        ops_system.router,
+        reservations.router,
+        waitlist.router,
+        gate.router,
+        admin_seats.router,
+        admin_violations.router,
+        reports.router,
+    ]
+    # 接口版本化（ADR-15）：/api/v1 为正式路径，/api 过渡期保留为别名。
+    for router in routers:
+        app.include_router(router, prefix="/api/v1")
+    for router in routers:
+        app.include_router(router, prefix="/api", include_in_schema=False)
     return app
 
 

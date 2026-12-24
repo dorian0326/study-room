@@ -27,7 +27,7 @@ async function loadReport() {
   error.value = ''
   try {
     const params = new URLSearchParams({ start: start.value, end: end.value })
-    const response = await fetch(`/api/admin/reports?${params}`, {
+    const response = await fetch(`/api/v1/admin/reports?${params}`, {
       headers: { Authorization: `Bearer ${getToken()}` },
     })
     const data = await response.json()
@@ -46,7 +46,7 @@ async function downloadExcel() {
   error.value = ''
   try {
     const params = new URLSearchParams({ start: start.value, end: end.value })
-    const response = await fetch(`/api/admin/reports/export.xlsx?${params}`, {
+    const response = await fetch(`/api/v1/admin/reports/export.xlsx?${params}`, {
       headers: { Authorization: `Bearer ${getToken()}` },
     })
     if (!response.ok) {

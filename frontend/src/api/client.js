@@ -24,12 +24,12 @@ function detailMessage(detail, status) {
   return null
 }
 
-/** 调用后端 /api；失败时抛出带后端提示信息的 Error。 */
+/** 调用后端 /api/v1（ADR-15 接口版本化）；失败时抛出带后端提示信息的 Error。 */
 export async function api(path, { method = 'GET', body } = {}) {
   const headers = { 'Content-Type': 'application/json' }
   const token = getToken()
   if (token) headers.Authorization = `Bearer ${token}`
-  const resp = await fetch(`/api${path}`, {
+  const resp = await fetch(`/api/v1${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),

@@ -1,11 +1,14 @@
-"""仅站内通知的创建、去重和用户已读处理。"""
+"""站内通知发布（ADR-13）：业务事务内只写 Outbox 事件，Worker 异步投递。
 
-from sqlalchemy import select
+调用方签名保持不变；通知失败不再回滚或丢失主业务，投递失败进入
+重试队列，超过上限进入死信（关闭 GAP-A07）。
+"""
+
 from sqlalchemy.orm import Session
 
-from app.models import Notification
+from app.models import OutboxEvent
 from app.models.enums import NotificationType
-from app.timeutil import now
+from app.services.outbox import NOTIFICATION_EVENT, publish
 
 
 def create_notification(
@@ -15,25 +18,17 @@ def create_notification(
     notification_type: NotificationType,
     content: str,
     idempotency_key: str | None = None,
-) -> Notification:
-    """创建站内通知；事件键已存在时返回原记录以保持任务幂等。"""
-    # 重复任务和重复回调共用稳定事件键，避免用户收到重复消息。
-    if idempotency_key:
-        existing = session.scalar(
-            select(Notification).where(Notification.idempotency_key == idempotency_key)
-        )
-        if existing is not None:
-            return existing
-
-    # 通知只写入数据库，模型约束和此处固定 channel 均禁止邮件或短信外发。
-    notification = Notification(
-        user_id=user_id,
-        type=notification_type,
-        content=content,
-        sent_at=now(),
-        channel="in_app",
+) -> OutboxEvent:
+    """发布通知事件；事件键已存在时返回原事件以保持任务幂等。"""
+    return publish(
+        session,
+        event_type=NOTIFICATION_EVENT,
+        aggregate_type="user",
+        aggregate_id=user_id,
+        payload={
+            "user_id": user_id,
+            "notification_type": notification_type.value,
+            "content": content,
+        },
         idempotency_key=idempotency_key,
     )
-    session.add(notification)
-    session.flush()
-    return notification

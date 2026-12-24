@@ -77,7 +77,9 @@ def test_all_tables_created(engine):
     tables = set(inspect(engine).get_table_names())
     assert set(Base.metadata.tables) <= tables
     assert "zones" not in tables  # 区域为座位属性（HD-47）
-    assert "waitlist_entries" not in tables  # 候补移出范围（HD-41）
+    assert "waitlist_entries" in tables  # v1.1 演化重新纳入候补（HD-41 变更）
+    assert "outbox_events" in tables
+    assert "policy_versions" in tables
 
 
 def test_migration_rerunnable_and_reversible(db_url):

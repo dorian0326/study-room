@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     # 未签到预约的后台检查间隔；0 关闭后台检查（例如测试），请求仍会补做检查。
     # 默认 60 秒；与 #33 的固定一分钟扫描兼容，测试中设为 0。
     reservation_sweep_interval_seconds: float = Field(60, ge=0)
+    # v1.1 演化：后台工作默认由独立 Worker 进程承担（python -m app.worker）；
+    # 本地开发可开启此开关让 Web 进程内嵌后台任务，生产保持关闭。
+    run_background_in_web: bool = False
+    # Worker 主循环间隔（秒）：事件投递与预约扫尾。
+    worker_interval_seconds: float = Field(5, gt=0)
 
     # ---- 认证（#6）----
     # 登录会话有效期（分钟），默认 12 小时

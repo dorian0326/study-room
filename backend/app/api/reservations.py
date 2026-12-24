@@ -264,7 +264,7 @@ def reserve_seat(
 @router.patch("/reservations/{rid}/seat")
 def change_seat(rid: int, body: ChangeSeatIn, user: Owner, session: SessionDep):
     service.expire_due(session)
-    return service.change_seat(session, user.id, rid, body.seat_id)
+    return service.change_seat(session, user.id, rid, body.seat_id, body.expected_version)
 
 
 @router.post("/reservations/{reservation_id}/check-in")

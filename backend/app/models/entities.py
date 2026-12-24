@@ -1,4 +1,4 @@
-"""核心数据对象（DO-001 ~ DO-016，DO-005 区域与 DO-012 候补不单独建表）。"""
+"""核心数据对象（DO-001 ~ DO-016；v1.1 演化新增 DO-012 候补与 Outbox 事件表）。"""
 
 from datetime import date, datetime, time
 
@@ -115,6 +115,8 @@ class Seat(Base):
         str_enum(E.SeatStatus, "seat_status"), default=E.SeatStatus.AVAILABLE, nullable=False
     )
     status_changed_at: Mapped[datetime | None] = mapped_column(LocalDateTime)
+    # 乐观锁版本列（GAP-A01）：管理员编辑以版本条件更新，冲突返回 409。
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
 
     room: Mapped[StudyRoom] = relationship(back_populates="seats")
 
@@ -173,6 +175,12 @@ class Reservation(TimestampMixin, Base):
     # 幂等键：重复提交去重（#13 使用）
     idempotency_key: Mapped[str | None] = mapped_column(String(64), unique=True)
     request_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    # 规则版本快照（GAP-A08）：裁决按创建时所依据的规则版本执行。
+    policy_version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("policy_versions.id", ondelete="SET NULL")
+    )
+    # 乐观锁版本列（GAP-A01）。
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
 
     user: Mapped[User] = relationship()
     seat: Mapped[Seat] = relationship()
@@ -363,3 +371,67 @@ class EntryExitRecord(Base):
     manual_note: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (UniqueConstraint("source_system", "external_id"),)
+
+
+# DO-012 候补（v1.1 演化重新纳入，HD-41）：业务队列，状态保存在数据库表中。
+class WaitlistEntry(TimestampMixin, Base):
+    __tablename__ = "waitlist_entries"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    room_id: Mapped[int] = mapped_column(ForeignKey("study_rooms.id", ondelete="RESTRICT"))
+    seat_id: Mapped[int] = mapped_column(ForeignKey("seats.id", ondelete="RESTRICT"))
+    start_time: Mapped[datetime] = mapped_column(LocalDateTime)
+    end_time: Mapped[datetime] = mapped_column(LocalDateTime)
+    status: Mapped[E.WaitlistStatus] = mapped_column(
+        str_enum(E.WaitlistStatus, "waitlist_status"),
+        default=E.WaitlistStatus.WAITING,
+        nullable=False,
+    )
+    offered_at: Mapped[datetime | None] = mapped_column(LocalDateTime)
+    offer_expires_at: Mapped[datetime | None] = mapped_column(LocalDateTime)
+    reservation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("reservations.id", ondelete="SET NULL")
+    )
+    cancel_reason: Mapped[str | None] = mapped_column(String(128))
+
+    user: Mapped[User] = relationship()
+    seat: Mapped[Seat] = relationship()
+
+    __table_args__ = (
+        CheckConstraint("start_time < end_time", name="waitlist_start_before_end"),
+        Index(
+            "uq_waitlist_active_user_seat_start",
+            "user_id",
+            "seat_id",
+            "start_time",
+            unique=True,
+            sqlite_where=text("status IN ('WAITING', 'OFFERED')"),
+        ),
+        Index("ix_waitlist_seat_slot_status", "seat_id", "start_time", "status"),
+    )
+
+
+# 平台层：事务性 Outbox 事件（ADR-13）。与业务数据同库同事务写入，Worker 异步投递。
+class OutboxEvent(Base):
+    __tablename__ = "outbox_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    aggregate_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    aggregate_id: Mapped[str | None] = mapped_column(String(64))
+    payload: Mapped[str] = mapped_column(Text, nullable=False)  # JSON
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    status: Mapped[E.OutboxStatus] = mapped_column(
+        str_enum(E.OutboxStatus, "outbox_status"),
+        default=E.OutboxStatus.PENDING,
+        nullable=False,
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(LocalDateTime)
+    locked_until: Mapped[datetime | None] = mapped_column(LocalDateTime)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(LocalDateTime, nullable=False)
+    processed_at: Mapped[datetime | None] = mapped_column(LocalDateTime)
+
+    __table_args__ = (Index("ix_outbox_status_next", "status", "next_attempt_at"),)

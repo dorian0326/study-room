@@ -14,6 +14,7 @@ const notice = ref('')
 const rooms = ref([])
 const seats = ref([])
 const mine = ref([])
+const waitlist = ref([])
 const history = ref([])
 const selectedSeat = ref(null)
 const changeSeatInfo = ref(null)
@@ -170,6 +171,53 @@ async function loadMine() {
   mine.value = await api('/reservations?scope=current')
 }
 
+async function loadWaitlist() {
+  waitlist.value = await api('/waitlist/mine')
+}
+
+const WAITLIST_LABELS = {
+  WAITING: '排队中',
+  OFFERED: '待确认转正',
+  CONFIRMED: '已转正',
+  EXPIRED: '已过期',
+  CANCELLED: '已取消',
+}
+
+function joinWaitlist(seat) {
+  return guard(async () => {
+    if (!search.date || !search.start_time || !search.end_time) {
+      throw new Error('请先选择日期与时段')
+    }
+    const entry = await api('/waitlist', {
+      method: 'POST',
+      body: {
+        seat_id: seat.id,
+        start_time: withTz(toIso(search.date, search.start_time)),
+        end_time: withTz(toIso(search.date, search.end_time)),
+      },
+    })
+    notice.value = `已加入候补：${seat.room_name} / ${seat.code}，当前第 ${entry.position} 位`
+    await loadWaitlist()
+  })
+}
+
+function confirmWaitlist(entry) {
+  return guard(async () => {
+    const created = await api(`/waitlist/${entry.id}/confirm`, { method: 'POST' })
+    notice.value = `候补转正成功：${created.reservation_no}`
+    await loadWaitlist()
+    await loadMine()
+    await loadSeats()
+  })
+}
+
+function leaveWaitlist(entry) {
+  return guard(async () => {
+    await api(`/waitlist/${entry.id}/leave`, { method: 'POST' })
+    await loadWaitlist()
+  }, '已退出候补')
+}
+
 async function loadHistory() {
   history.value = await api('/reservations?scope=history')
 }
@@ -180,6 +228,7 @@ async function refreshAll() {
     await loadRooms()
     await loadSeats()
     await loadMine()
+    await loadWaitlist()
     await loadHistory()
   })
 }
@@ -338,6 +387,7 @@ onMounted(async () => {
     applySaneDefaults(rooms.value)
     await loadSeats()
     await loadMine()
+    await loadWaitlist()
     await loadHistory()
   })
   loading.value = false
@@ -351,6 +401,7 @@ const SECTION_TABS = [
   { id: 'sec-search', label: '找座位' },
   { id: 'sec-create', label: '预约' },
   { id: 'sec-mine', label: '我的预约' },
+  { id: 'sec-waitlist', label: '我的候补' },
   { id: 'sec-history', label: '历史' },
 ]
 const activeTab = ref('sec-rooms')
@@ -517,6 +568,9 @@ function jumpTo(id) {
                   @click="useSeatForBooking(seat)"
                 >
                   选用
+                </button>
+                <button v-if="seat.status === 'reserved'" type="button" @click="joinWaitlist(seat)">
+                  加入候补
                 </button>
               </td>
             </tr>
@@ -717,6 +771,56 @@ function jumpTo(id) {
         </div>
         <button :disabled="!changeForm.seat_id">确认改约</button>
       </form>
+    </section>
+
+    <section id="sec-waitlist" class="panel">
+      <h3>我的候补</h3>
+      <EmptyState
+        v-if="!waitlist.length"
+        title="暂无候补。座位被约满时，可在座位列表点「加入候补」排队。"
+      />
+      <div v-else class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>座位</th>
+              <th>时段</th>
+              <th>状态</th>
+              <th>位置</th>
+              <th>确认截止</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="entry in waitlist" :key="entry.id">
+              <td>
+                <strong>{{ entry.seat_code }}</strong> · {{ entry.room_name }}
+              </td>
+              <td>{{ fmt(entry.start_time) }} – {{ fmt(entry.end_time) }}</td>
+              <td>{{ WAITLIST_LABELS[entry.status] || entry.status }}</td>
+              <td>{{ entry.position === 0 ? '已轮到' : (entry.position ?? '—') }}</td>
+              <td>{{ entry.offer_expires_at ? fmt(entry.offer_expires_at) : '—' }}</td>
+              <td class="actions">
+                <button
+                  v-if="entry.status === 'OFFERED'"
+                  type="button"
+                  class="primary"
+                  @click="confirmWaitlist(entry)"
+                >
+                  确认转正
+                </button>
+                <button
+                  v-if="['WAITING', 'OFFERED'].includes(entry.status)"
+                  type="button"
+                  @click="leaveWaitlist(entry)"
+                >
+                  退出候补
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section id="sec-history" class="panel">

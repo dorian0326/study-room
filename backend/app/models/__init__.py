@@ -1,7 +1,7 @@
 from app.models import enums
 from app.models.auth import AuthSession, PasswordResetToken
 from app.models.base import Base
-from app.models.config import CalendarDay, SystemSetting
+from app.models.config import CalendarDay, PolicyVersion, SystemSetting
 from app.models.entities import (
     Appeal,
     ArrivalRecord,
@@ -9,6 +9,7 @@ from app.models.entities import (
     EntryExitRecord,
     Notification,
     OpeningSchedule,
+    OutboxEvent,
     Permission,
     Reservation,
     Restriction,
@@ -17,6 +18,7 @@ from app.models.entities import (
     StudyRoom,
     User,
     ViolationRecord,
+    WaitlistEntry,
     role_permissions,
     user_roles,
 )
@@ -32,6 +34,8 @@ __all__ = [
     "EntryExitRecord",
     "LoginLog",
     "Notification",
+    "OutboxEvent",
+    "PolicyVersion",
     "OpeningSchedule",
     "PasswordResetToken",
     "Permission",
@@ -43,6 +47,7 @@ __all__ = [
     "SystemSetting",
     "User",
     "ViolationRecord",
+    "WaitlistEntry",
     "enums",
     "role_permissions",
     "user_roles",

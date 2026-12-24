@@ -369,6 +369,7 @@ def test_unattended_expiry_worker_and_dedup(api_db, seats, actors, clock, monkey
     monkeypatch.setattr(worker, "SessionLocal", api_db)
     monkeypatch.setattr(worker, "full_sweep", full_sweep)
     monkeypatch.setattr(get_settings(), "reservation_sweep_interval_seconds", 0.02)
+    monkeypatch.setattr(get_settings(), "run_background_in_web", True)
     # 没有任何 HTTP 请求也必须自动失效。
     with TestClient(create_app()):
         assert completed.wait(3), "background worker did not execute"

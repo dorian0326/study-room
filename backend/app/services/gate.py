@@ -12,6 +12,7 @@ from app.db import transaction
 from app.models import ArrivalRecord, EntryExitRecord, Reservation, User
 from app.models import enums as E
 from app.schemas.workflows import GateEventIn
+from app.services.gate_port import ArrivalEvidence, MockGateAdapter
 from app.services.notifications import create_notification
 from app.services.settings import get_business_settings
 from app.services.violations import record_violation
@@ -35,7 +36,16 @@ def _find_user(session: Session, masked_user_key: str) -> User | None:
 
 
 def process_gate_event(session: Session, body: GateEventIn) -> dict:
-    """持久化 mock 门禁事件，延迟超过五分钟时要求人工申诉核验。"""
+    """经模拟适配器与防腐层把外部事件翻译为到达证据后处理。"""
+    evidence = MockGateAdapter([body]).fetch_events()[0]
+    return process_arrival_evidence(session, evidence)
+
+
+def process_arrival_evidence(session: Session, body: ArrivalEvidence) -> dict:
+    """消费到达证据：持久化事件，延迟超过五分钟时要求人工申诉核验。
+
+    业务核心只依赖 ArrivalEvidence，不感知门禁设备协议（ADR-14）。
+    """
     moment = now()
     recorded_at = body.recorded_at.astimezone(moment.tzinfo)
     delay_seconds = int((moment - recorded_at).total_seconds())

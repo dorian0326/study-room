@@ -126,6 +126,25 @@ class RestrictionStatus(StrEnum):
     EXPIRED = "expired"  # 已过期
 
 
+class WaitlistStatus(StrEnum):
+    WAITING = "WAITING"
+    OFFERED = "OFFERED"
+    CONFIRMED = "CONFIRMED"
+    EXPIRED = "EXPIRED"
+    CANCELLED = "CANCELLED"
+
+
+ACTIVE_WAITLIST_STATUSES = (WaitlistStatus.WAITING, WaitlistStatus.OFFERED)
+
+
+class OutboxStatus(StrEnum):
+    PENDING = "PENDING"
+    PROCESSING = "PROCESSING"
+    SENT = "SENT"
+    FAILED = "FAILED"
+    DEAD = "DEAD"
+
+
 class NotificationType(StrEnum):
     RESERVATION_CONFIRMED = "reservation_confirmed"
     CHECKIN_REMINDER = "checkin_reminder"
@@ -133,6 +152,7 @@ class NotificationType(StrEnum):
     MAINTENANCE = "maintenance"
     SYSTEM = "system"
     TEMP_LEAVE = "temp_leave"
+    WAITLIST = "waitlist"
 
 
 class AuditOpType(StrEnum):

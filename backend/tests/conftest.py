@@ -44,6 +44,7 @@ def api_db(tmp_path):
 def client(api_db):
     from app.db import get_session
     from app.main import create_app
+    from app.services.outbox import dispatch_pending
 
     app = create_app()
 
@@ -52,7 +53,17 @@ def client(api_db):
             yield s
 
     app.dependency_overrides[get_session] = _session
-    with TestClient(app) as c:
+
+    class WorkerBackedClient(TestClient):
+        """模拟独立 Worker 常驻投递：每次请求后投递 Outbox 通知事件。"""
+
+        def request(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN201
+            response = super().request(*args, **kwargs)
+            with api_db() as s:
+                dispatch_pending(s)
+            return response
+
+    with WorkerBackedClient(app) as c:
         yield c
 
 

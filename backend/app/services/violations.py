@@ -45,6 +45,7 @@ def record_violation(
     reservation_id: int | None,
     description: str,
     occurred_at=None,
+    settings=None,
 ) -> ViolationRecord:
     """记录违规并按 14 天首次违规窗口计算警告或阶梯禁约。
 
@@ -61,7 +62,7 @@ def record_violation(
         if existing is not None:
             return existing
 
-    settings = get_business_settings(session)
+    settings = settings or get_business_settings(session)
     moment = occurred_at or now()
 
     # 含 is_offset 记录，避免 BR-093 首条抵消事件无法延续同一周期窗口。
